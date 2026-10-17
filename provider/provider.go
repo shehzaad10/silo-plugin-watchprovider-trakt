@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -28,16 +29,18 @@ const (
 )
 
 // Server implements the watch-sync provider for Trakt. It keeps no state
-// between RPCs except the in-memory request pacing, keyed by token digest.
+// between RPCs except request pacing and bounded, short-lived identity resolutions.
 type Server struct {
 	pluginv1.UnimplementedWatchSyncProviderServer
 	http      *http.Client
+	logger    *slog.Logger
 	baseURL   string
 	userAgent string
 	// writes paces authenticated writes per access token; pages paces paged
-	// reads per access token.
-	writes *credentialLimiter
-	pages  *credentialLimiter
+	// reads and scrobble lookups per access token.
+	writes    *credentialLimiter
+	pages     *credentialLimiter
+	scrobbles scrobbleResolutionCache
 	// responseBytes bounds the encoded items of one ListRemoteState response.
 	responseBytes int
 	// sleep and now are replaced by tests.
@@ -53,6 +56,7 @@ func NewServer(httpClient *http.Client, version string) *Server {
 	}
 	return &Server{
 		http:      httpClient,
+		logger:    defaultScrobbleLogger(),
 		baseURL:   defaultBaseURL,
 		userAgent: userAgent(version),
 		writes:    newCredentialLimiter(writeInterval, writeBurst),
@@ -62,6 +66,16 @@ func NewServer(httpClient *http.Client, version string) *Server {
 		responseBytes: 2 << 20,
 		now:           time.Now,
 	}
+}
+
+// WithLogger sets the diagnostic logger. Configure it before serving RPCs.
+// A nil logger restores structured logging to stderr.
+func (s *Server) WithLogger(logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = defaultScrobbleLogger()
+	}
+	s.logger = logger
+	return s
 }
 
 // DeviceAuthorization returns the device-code service that shares this

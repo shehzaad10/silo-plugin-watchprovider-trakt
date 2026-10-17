@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -49,6 +50,10 @@ type apiClient struct {
 // short Retry-After is retried in place with the same body. The status is the
 // final response's, or zero when none arrived.
 func (c *apiClient) do(ctx context.Context, method, path string, query url.Values, payload, out any) (int, http.Header, *pluginv1.WatchSyncFault) {
+	return c.doRequest(ctx, method, path, query, payload, out, false)
+}
+
+func (c *apiClient) doRequest(ctx context.Context, method, path string, query url.Values, payload, out any, paceRead bool) (int, http.Header, *pluginv1.WatchSyncFault) {
 	var body []byte
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
@@ -61,6 +66,11 @@ func (c *apiClient) do(ctx context.Context, method, path string, query url.Value
 	// unauthenticated and count against the application instead.
 	paced := c.token != "" && method != http.MethodGet
 	for attempt := 0; ; attempt++ {
+		if paceRead {
+			if err := c.server.pages.Wait(ctx, c.token); err != nil {
+				return 0, nil, limiterWaitFault(ctx, pageInterval)
+			}
+		}
 		if paced {
 			if err := c.server.writes.Wait(ctx, c.token); err != nil {
 				return 0, nil, limiterWaitFault(ctx, writeInterval)
@@ -68,7 +78,7 @@ func (c *apiClient) do(ctx context.Context, method, path string, query url.Value
 		}
 		result, fault := c.roundTrip(ctx, method, path, query, body, out)
 		if fault != nil {
-			return 0, nil, fault
+			return result.status, result.header, fault
 		}
 		if result.status != http.StatusTooManyRequests {
 			if result.failed() {
@@ -137,8 +147,17 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path string, query ur
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
+	// Cancellation observed here is known to precede dispatch. Once Do starts,
+	// an error cannot reliably establish whether Trakt accepted the write.
+	if ctx.Err() != nil {
+		return httpResult{}, deadlineFault()
+	}
 	resp, err := c.server.http.Do(req)
 	if err != nil {
+		if method == http.MethodPost && strings.HasPrefix(path, "/scrobble/") {
+			c.server.scrobbleTransportDiagnostic(ctx, slog.LevelWarn, path)
+			return httpResult{}, temporaryFault("Trakt scrobble delivery is unknown after a transport failure; host recovery may duplicate a play")
+		}
 		if ctx.Err() != nil {
 			return httpResult{}, deadlineFault()
 		}
@@ -151,14 +170,21 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path string, query ur
 		return result, nil
 	}
 	if out != nil && resp.StatusCode != http.StatusNoContent {
-		if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(out); err != nil {
+		decoder := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes))
+		if err := decoder.Decode(out); err != nil {
 			if err == io.EOF && strings.HasPrefix(path, "/scrobble/") {
 				return result, nil
 			}
 			if ctx.Err() != nil {
-				return httpResult{}, deadlineFault()
+				return result, deadlineFault()
 			}
-			return httpResult{}, temporaryFault("Trakt returned an unreadable response")
+			return result, temporaryFault("Trakt returned an unreadable response")
+		}
+		if strings.HasPrefix(path, "/scrobble/") {
+			var trailing json.RawMessage
+			if err := decoder.Decode(&trailing); err != io.EOF {
+				return result, temporaryFault("Trakt returned an unreadable response")
+			}
 		}
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
