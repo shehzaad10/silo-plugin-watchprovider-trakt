@@ -152,6 +152,9 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path string, query ur
 	}
 	if out != nil && resp.StatusCode != http.StatusNoContent {
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(out); err != nil {
+			if err == io.EOF && strings.HasPrefix(path, "/scrobble/") {
+				return result, nil
+			}
 			if ctx.Err() != nil {
 				return httpResult{}, deadlineFault()
 			}
