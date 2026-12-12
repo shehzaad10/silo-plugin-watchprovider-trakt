@@ -41,6 +41,7 @@ func (c *apiClient) cachedScrobbleIDs(ctx context.Context, media *pluginv1.Watch
 			if entry.done != nil {
 				done := entry.done
 				cache.mu.Unlock()
+				c.server.playbackLog(ctx, "resolution_cache", "state", "wait")
 				select {
 				case <-ctx.Done():
 					return nil, deadlineFault()
@@ -51,6 +52,7 @@ func (c *apiClient) cachedScrobbleIDs(ctx context.Context, media *pluginv1.Watch
 			if c.server.clock().Before(entry.expires) {
 				ids := copyScrobbleIDs(entry.ids)
 				cache.mu.Unlock()
+				c.server.playbackLog(ctx, "resolution_cache", "state", "hit")
 				return ids, nil
 			}
 			delete(cache.entries, key)
@@ -66,11 +68,13 @@ func (c *apiClient) cachedScrobbleIDs(ctx context.Context, media *pluginv1.Watch
 		if len(cache.entries) >= scrobbleResolutionLimit {
 			// Prefer fresh evidence over evicting an in-flight resolution.
 			cache.mu.Unlock()
+			c.server.playbackLog(ctx, "resolution_cache", "state", "bypass")
 			return resolve()
 		}
 		entry := &scrobbleResolution{done: make(chan struct{})}
 		cache.entries[key] = entry
 		cache.mu.Unlock()
+		c.server.playbackLog(ctx, "resolution_cache", "state", "miss")
 		ids, fault := resolve()
 		cache.mu.Lock()
 		done := entry.done

@@ -227,7 +227,7 @@ func TestRefreshReturnsTheRotatedTokens(t *testing.T) {
 	}
 	credentials := response.GetCredentials()
 	if credentials.GetAccessToken() != "next-access" || credentials.GetRefreshToken() != "next-refresh" ||
-		!credentials.GetExpiresAt().AsTime().Equal(now.Add(24*time.Hour)) || len(credentials.GetSecretAttributes()) != 0 {
+		!credentials.GetExpiresAt().AsTime().Equal(now.Add(24*time.Hour)) || credentials.GetSecretAttributes()[viewingScopeAttribute] != tokenViewingScope(testAccessToken) {
 		t.Fatalf("credentials = %v", credentials)
 	}
 }

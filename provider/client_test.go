@@ -84,6 +84,7 @@ func TestRateLimitShortRetryAfterRetriesInPlaceWithSameBody(t *testing.T) {
 	var bodies []string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(strings.NewReader(string(raw)))
 		bodies = append(bodies, string(raw))
 		if len(bodies) == 1 {
 			w.Header().Set("Retry-After", "1")
@@ -91,6 +92,7 @@ func TestRateLimitShortRetryAfterRetriesInPlaceWithSameBody(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
+		writePlaybackFixture(t, w, r, `{}`)
 	}))
 	defer upstream.Close()
 	server, sleeps := newTestServer(t, upstream)
@@ -152,6 +154,7 @@ func TestWriteLimiterPacesPerTokenAndLeavesReadsAlone(t *testing.T) {
 		}
 		writes.Add(1)
 		w.WriteHeader(http.StatusCreated)
+		writePlaybackFixture(t, w, r, `{}`)
 	}))
 	defer upstream.Close()
 	server, _ := newTestServer(t, upstream)

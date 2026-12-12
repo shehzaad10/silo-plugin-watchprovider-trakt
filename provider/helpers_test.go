@@ -1,9 +1,11 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -82,8 +84,78 @@ func writeFixture(t *testing.T, w http.ResponseWriter, format string, args ...an
 
 func decodeBody(t *testing.T, r *http.Request, out any) {
 	t.Helper()
-	if err := json.NewDecoder(r.Body).Decode(out); err != nil {
-		t.Errorf("decode %s %s body: %v", r.Method, r.URL.Path, err)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Errorf("read fixture request: %v", err)
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	if err := json.Unmarshal(raw, out); err != nil {
+		t.Errorf("decode %s %s: %v", r.Method, r.URL.Path, err)
+	}
+}
+
+// Complete successful playback fixture for resolver tests. Adversarial response
+// tests use writeFixture directly so missing/incorrect fields remain malformed.
+func playbackFixtureBody(t *testing.T, r *http.Request, format string, args ...any) string {
+	t.Helper()
+	if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/scrobble/") {
+		return fmt.Sprintf(format, args...)
+	}
+	var body map[string]any
+	if json.Unmarshal([]byte(fmt.Sprintf(format, args...)), &body) != nil || body == nil {
+		return fmt.Sprintf(format, args...)
+	}
+	var sent map[string]any
+	decodeBody(t, r, &sent)
+	action := "start"
+	if strings.HasSuffix(r.URL.Path, "/pause") {
+		action = "pause"
+	}
+	if strings.HasSuffix(r.URL.Path, "/stop") {
+		action = "pause"
+		if sent["progress"].(float64) >= 80 {
+			action = "scrobble"
+		}
+	}
+	body["action"], body["progress"], body["id"] = action, sent["progress"], 123456
+	for _, kind := range []string{"episode", "movie"} {
+		item, ok := sent[kind].(map[string]any)
+		if !ok {
+			continue
+		}
+		if body[kind] == nil {
+			body[kind] = map[string]any{"ids": item["ids"]}
+			continue
+		}
+		result := body[kind].(map[string]any)
+		ids, ok := result["ids"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if kind == "episode" && ids["trakt"] == nil {
+			ids["trakt"] = item["ids"].(map[string]any)["trakt"]
+		}
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func writePlaybackFixture(t *testing.T, w http.ResponseWriter, r *http.Request, format string, args ...any) {
+	t.Helper()
+	writeFixture(t, w, "%s", playbackFixtureBody(t, r, format, args...))
+}
+
+func requireViewingHeld(t *testing.T, response *pluginv1.WatchSyncApplyEventsResponse) {
+	t.Helper()
+	if response.GetFault().GetCode() == pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
+		return
+	}
+	if len(response.GetResults()) != 1 || response.Results[0].GetStatus() != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY || response.Results[0].GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
+		t.Fatalf("expected unresolved retry, got %v", response)
 	}
 }
 
@@ -179,9 +251,10 @@ func statuses(t *testing.T, response *pluginv1.WatchSyncApplyEventsResponse, eve
 
 func movieEvent(id string, operation pluginv1.WatchSyncOperation, ids map[string]string) *pluginv1.WatchSyncEvent {
 	return &pluginv1.WatchSyncEvent{
-		EventId:   id,
-		Operation: operation,
-		Media:     &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE, ExternalIds: ids},
+		EventId:        id,
+		WatchHistoryId: "history:" + id,
+		Operation:      operation,
+		Media:          &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_MOVIE, ExternalIds: ids},
 	}
 }
 
@@ -220,5 +293,16 @@ func requireNoSecrets(t *testing.T, message string, secrets ...string) {
 		if secret != "" && strings.Contains(message, secret) {
 			t.Fatalf("message %q leaks %q", message, secret)
 		}
+	}
+}
+
+// primeVerifiedScrobble isolates POST response tests from resolution tests. The
+// cached canonical ID represents an already corroborated resolution.
+func primeVerifiedScrobble(t *testing.T, s *Server, event *pluginv1.WatchSyncEvent) {
+	t.Helper()
+	c := &apiClient{server: s, token: testAccessToken, app: appConfig{clientID: testClientID, clientSecret: testClientSecret}}
+	_, fault := c.cachedScrobbleIDs(context.Background(), event.Media, func() (map[string]int, *pluginv1.WatchSyncFault) { return map[string]int{"trakt": 20}, nil })
+	if fault != nil {
+		t.Fatal(fault)
 	}
 }

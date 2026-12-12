@@ -1,3 +1,5 @@
+Current status: this file preserves historical investigation states. Its earlier “authoritative” labels apply to those states only. See [RELEASE-REVIEW.md](RELEASE-REVIEW.md) for the reproducible Test 7 baseline and 0.3.0 review build.
+
 # Scrobble outcome correction — 2026-10-17
 
 ## Current implementation status

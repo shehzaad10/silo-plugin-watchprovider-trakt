@@ -2,7 +2,6 @@ package provider
 
 import (
 	"testing"
-	"time"
 )
 
 // The keys must match Silo's built-in Trakt provider byte for byte, because
@@ -60,21 +59,6 @@ func TestLocalPlayKeyMatchesTheHostKey(t *testing.T) {
 		if got := localPlayKey(tc.kind, tc.own, tc.series, 4, 5); got != tc.want {
 			t.Errorf("%s: key = %q, want %q", tc.name, got, tc.want)
 		}
-	}
-}
-
-func TestPlayMatchKeyComparesToTheMinute(t *testing.T) {
-	t.Parallel()
-	at := time.Date(2026, 5, 4, 12, 0, 59, 999, time.UTC)
-	if got, want := playMatchKey(kindMovie, "tmdb:1", at), "movie|tmdb:1|2026-05-04T12:00:00Z"; got != want {
-		t.Fatalf("key = %q, want %q", got, want)
-	}
-	other := time.Date(2026, 5, 4, 14, 0, 10, 0, time.FixedZone("CEST", 2*60*60))
-	if playMatchKey(kindMovie, "tmdb:1", other) != playMatchKey(kindMovie, "tmdb:1", at) {
-		t.Fatal("the same UTC minute in another zone must match")
-	}
-	if playMatchKey(kindEpisode, "tmdb:1", at) == playMatchKey(kindMovie, "tmdb:1", at) {
-		t.Fatal("a movie and an episode with the same TMDB number must not match")
 	}
 }
 

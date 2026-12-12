@@ -8,3 +8,7 @@
 # Local SDK development
 /go.work
 /go.work.sum
+
+# Local packaging helpers
+__pycache__/
+*.pyc

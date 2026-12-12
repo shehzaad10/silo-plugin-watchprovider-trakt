@@ -8,7 +8,7 @@ import (
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 )
 
-func TestScrobbleAcknowledgesIncorrectEpisodeResponse(t *testing.T) {
+func TestScrobbleHoldsIncorrectEpisodeResponse(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
@@ -24,6 +24,7 @@ func TestScrobbleAcknowledgesIncorrectEpisodeResponse(t *testing.T) {
 
 	event := &pluginv1.WatchSyncEvent{
 		EventId:         "scrobble:stop:test-episode",
+		WatchHistoryId:  "cops-regression-viewing",
 		Operation:       pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
 		PositionSeconds: 1100,
 		DurationSeconds: 1200,
@@ -37,8 +38,8 @@ func TestScrobbleAcknowledgesIncorrectEpisodeResponse(t *testing.T) {
 		},
 	}
 
-	got := statuses(t, applyEvents(t, server, event), event)
-	if got[event.GetEventId()] != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
-		t.Fatalf("incorrect episode response was not acknowledged: status = %v", got[event.GetEventId()])
+	primeVerifiedScrobble(t, server, event)
+	for range 2 {
+		requireViewingHeld(t, applyEvents(t, server, event))
 	}
 }

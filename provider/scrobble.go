@@ -12,12 +12,15 @@ import (
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 )
 
-// applyScrobble forwards one playback event. Trakt itself decides from the
-// progress whether a stop records a play (at 80% or more), as it did for
-// Silo's built-in provider.
+// applyScrobble forwards one playback event. Only host-completed playback may
+// record a play; Trakt must independently confirm completion in its response.
 func (s *Server) applyScrobble(ctx context.Context, client *apiClient, operation pluginv1.WatchSyncOperation, group eventGroup) *pluginv1.WatchSyncFault {
 	index := group.pending[0]
 	event := group.events[index]
+	ctx = s.playbackContext(ctx, event)
+	if operation == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP && client.pendingViewing(event) {
+		return uncertainViewingFault()
+	}
 	if kind := mediaKind(event.GetMedia()); kind != kindMovie && kind != kindEpisode {
 		group.reject(index, "Trakt scrobbles movies and episodes only")
 		return nil
@@ -33,36 +36,84 @@ func (s *Server) applyScrobble(ctx context.Context, client *apiClient, operation
 	if fault != nil {
 		return group.fail([]int{index}, fault)
 	}
-	var response struct {
-		Show    *traktShow    `json:"show"`
-		Episode *traktEpisode `json:"episode"`
+	// Silo's completed flag is authoritative. Trakt would record a stop at
+	// this percentage even when Silo says unfinished; pause preserves the real
+	// resume percentage without creating a viewing or inventing progress.
+	if operation == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP && !event.GetCompleted() && payload["progress"].(float64) >= 80 {
+		path = "/scrobble/pause"
 	}
-	status, _, fault := client.do(ctx, http.MethodPost, path, nil, payload, &response)
+	if operation == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP && event.GetCompleted() && event.GetWatchHistoryId() == "" && event.GetPlaybackSessionId() == "" {
+		return temporaryFault("Trakt completed viewing requires a stable Silo watch-history or playback-session ID; no write dispatched")
+	}
+	s.diagnoseSelected(ctx, payload)
+	stopping := operation == pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP
+	var key [32]byte
+	if stopping {
+		var item any
+		if mediaKind(event.GetMedia()) == kindEpisode {
+			item = traktIDs{Trakt: payload["episode"].(map[string]any)["ids"].(map[string]int)["trakt"]}
+		} else {
+			item = payload["movie"].(map[string]any)["ids"]
+		}
+		var receipt *viewingReceipt
+		key, receipt, fault = client.beginViewing(event, item)
+		if fault != nil {
+			return fault
+		}
+		if receipt != nil {
+			applyViewingReceipt(group, index, receipt)
+			return nil
+		}
+	}
+	var response scrobbleResponse
+	dispatchCtx, marker := dispatchContext(ctx)
+	status, _, fault := client.do(dispatchCtx, http.MethodPost, path, nil, payload, &response)
+	s.diagnoseReturned(ctx, status, fault, response.Show, response.Episode)
 	if fault != nil {
-		if status >= 200 && status < 300 {
-			s.scrobbleDiagnostic(ctx, slog.LevelWarn, operation, status, "identity_unverifiable")
-			group.set(index, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED)
+		s.diagnoseScrobbleOutcome(ctx, response, false, false, false)
+		// A sub-1% stop is explicitly ignored by Trakt. This known refusal
+		// cannot be helped by retrying. Other 422s retain existing handling.
+		if path == "/scrobble/stop" && status == http.StatusUnprocessableEntity && payload["progress"].(float64) < 1 {
+			client.forgetViewing(key)
+			group.reject(index, "Trakt ignored the stop because playback progress is below 1%")
 			return nil
 		}
-		// Trakt answers 409 when it scrobbled the same item moments ago, so a
-		// redelivered stop does not record a second play.
-		if status == http.StatusConflict {
-			group.set(index, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE)
-			return nil
-		}
-		return group.fail([]int{index}, fault)
-	}
-	if mediaKind(event.GetMedia()) == kindEpisode {
-		outcome := validateScrobbleIdentity(event.GetMedia(), payload, response.Show, response.Episode)
-		switch outcome {
-		case scrobbleMismatch:
+		if status == http.StatusNotFound {
 			client.invalidateScrobbleIDs(event.GetMedia())
-			s.scrobbleDiagnostic(ctx, slog.LevelError, operation, status, "identity_mismatch")
-		case scrobbleUnverifiable:
-			s.scrobbleDiagnostic(ctx, slog.LevelWarn, operation, status, "identity_unverifiable")
+		}
+		// A 409 only identifies a recent play of the item. It does not identify
+		// this logical viewing and must not suppress a legitimate rewatch.
+		if !marker.Load() || (refusedViewingWrite(status) && status != http.StatusConflict) {
+			if stopping {
+				client.forgetViewing(key)
+			}
+			return group.fail([]int{index}, fault)
+		}
+		s.scrobbleDiagnostic(ctx, slog.LevelWarn, operation, status, "delivery_unconfirmed")
+		return unconfirmedScrobbleFault(stopping)
+	}
+	if status != http.StatusOK && status != http.StatusCreated {
+		s.diagnoseScrobbleOutcome(ctx, response, true, false, false)
+		return unconfirmedScrobbleFault(stopping)
+	}
+	recorded, reason := response.validate(event, payload)
+	s.diagnoseScrobbleOutcome(ctx, response, true, reason == "", recorded)
+	if reason != "" {
+		level := slog.LevelWarn
+		if reason == "identity_mismatch" {
+			client.invalidateScrobbleIDs(event.GetMedia())
+			level = slog.LevelError
+		}
+		s.scrobbleDiagnostic(ctx, level, operation, status, reason)
+		return unconfirmedScrobbleFault(stopping)
+	}
+	if stopping {
+		if recorded {
+			client.finishViewing(key, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED, nil, *response.ID)
+		} else {
+			client.forgetViewing(key)
 		}
 	}
-
 	group.set(index, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED)
 	return nil
 }
@@ -94,9 +145,12 @@ func positiveScrobbleID(ids map[string]string, key string) (int, bool) {
 // scrobblePayload is shared by start, pause and stop. Movie serialization stays
 // unchanged. Episode requests contain only supported positive identifiers.
 func scrobblePayload(ctx context.Context, client *apiClient, event *pluginv1.WatchSyncEvent, now time.Time) (map[string]any, *pluginv1.WatchSyncFault) {
-	progress := 0.0
-	if event.GetDurationSeconds() > 0 {
-		progress = event.GetPositionSeconds() / event.GetDurationSeconds() * 100
+	progress, fault := playbackProgress(event)
+	if fault != nil {
+		return nil, fault
+	}
+	if fault := episodeExtentFault(event.GetMedia()); fault != nil {
+		return nil, fault
 	}
 	payload := map[string]any{"progress": progress, "app_version": "Silo", "app_date": now.UTC().Format("2006-01-02")}
 	media := event.GetMedia()
@@ -104,65 +158,17 @@ func scrobblePayload(ctx context.Context, client *apiClient, event *pluginv1.Wat
 		payload["movie"] = map[string]any{"ids": traktIDsFrom(media.GetExternalIds())}
 		return payload, nil
 	}
-	own := media.GetExternalIds()
-	trakt, validTrakt := positiveScrobbleID(own, "trakt")
-	tvdb, validTVDB := positiveScrobbleID(own, "tvdb")
-	if !validTrakt || !validTVDB {
-		return nil, permanentFault("Trakt episode identifiers must be positive integers")
+	if client == nil {
+		return nil, permanentFault("Trakt episode resolution requires an API client")
 	}
-	var ids map[string]int
-	var fault *pluginv1.WatchSyncFault
-	if client != nil && (trakt == 0 && tvdb == 0 || trakt > 0 && tvdb > 0) {
-		ids, fault = client.cachedScrobbleIDs(ctx, media, func() (map[string]int, *pluginv1.WatchSyncFault) {
-			return scrobbleEpisodeIDs(ctx, client, media, trakt, tvdb)
-		})
-	} else {
-		ids, fault = scrobbleEpisodeIDs(ctx, client, media, trakt, tvdb)
-	}
+	ids, fault := client.cachedScrobbleIDs(ctx, media, func() (map[string]int, *pluginv1.WatchSyncFault) {
+		return canonicalScrobbleEpisode(ctx, client, media)
+	})
 	if fault != nil {
 		return nil, fault
 	}
 	payload["episode"] = map[string]any{"ids": ids}
 	return payload, nil
-}
-
-func scrobbleEpisodeIDs(ctx context.Context, client *apiClient, media *pluginv1.WatchSyncMedia, trakt, tvdb int) (map[string]int, *pluginv1.WatchSyncFault) {
-	ids := map[string]int{}
-	switch {
-	case trakt > 0 && tvdb > 0:
-		// Multiple supported namespaces must agree before a write, rather than
-		// relying on undocumented resolver handling of conflicting identifiers.
-		var matches []struct {
-			Type    string       `json:"type"`
-			Episode traktEpisode `json:"episode"`
-		}
-		_, header, fault := client.scrobbleLookup(ctx, fmt.Sprintf("/search/trakt/%d", trakt), url.Values{"type": {"episode"}, "limit": {"2"}, "page": {"1"}}, &matches)
-		if fault != nil {
-			return nil, fault
-		}
-		if !singleScrobbleLookupPage(header) || len(matches) != 1 || matches[0].Type != "episode" {
-			return nil, temporaryFault("Trakt episode lookup lacks complete unique identity evidence")
-		}
-		expected := traktIDs{Trakt: trakt, TVDB: tvdb}
-		if conflictingIDs(expected, matches[0].Episode.IDs) {
-			return nil, permanentFault("Trakt episode identifiers conflict")
-		}
-		if !scrobbleIDsVerified(expected, matches[0].Episode.IDs) {
-			return nil, temporaryFault("Trakt episode lookup is missing corroborating identifiers")
-		}
-		ids["trakt"] = trakt
-	case trakt > 0:
-		ids["trakt"] = trakt
-	case tvdb > 0:
-		ids["tvdb"] = tvdb
-	default:
-		resolved, fault := resolveScrobbleEpisode(ctx, client, media)
-		if fault != nil {
-			return nil, fault
-		}
-		ids["trakt"] = resolved
-	}
-	return ids, nil
 }
 
 // Resolve numbers under a verified show before writing. The public scrobble
@@ -190,6 +196,9 @@ func resolveScrobbleEpisode(ctx context.Context, client *apiClient, media *plugi
 	var show traktShow
 	if showTrakt > 0 {
 		_, _, fault := client.scrobbleLookup(ctx, fmt.Sprintf("/shows/%d", showTrakt), nil, &show)
+		if fault == nil {
+			client.server.diagnoseLookupIdentity(ctx, &show, nil)
+		}
 		if fault != nil {
 			return 0, fault
 		}
@@ -209,6 +218,12 @@ func resolveScrobbleEpisode(ctx context.Context, client *apiClient, media *plugi
 			Show traktShow `json:"show"`
 		}
 		_, header, fault := client.scrobbleLookup(ctx, "/search/"+namespace+"/"+url.PathEscape(id), url.Values{"type": {"show"}, "limit": {"2"}, "page": {"1"}}, &matches)
+		client.server.playbackLog(ctx, "lookup_candidates", "count", len(matches))
+		if fault == nil {
+			for i := 0; i < len(matches) && i < 2; i++ {
+				client.server.diagnoseLookupIdentity(ctx, &matches[i].Show, nil)
+			}
+		}
 		if fault != nil {
 			return 0, fault
 		}
@@ -219,7 +234,7 @@ func resolveScrobbleEpisode(ctx context.Context, client *apiClient, media *plugi
 	}
 	// Missing requested IDs cannot establish agreement either.
 	if conflictingIDs(expected, show.IDs) {
-		return reject()
+		return 0, permanentFault("Trakt show identifiers conflict: wrong-show candidate")
 	}
 	if show.IDs.Trakt <= 0 || !scrobbleIDsVerified(expected, show.IDs) {
 		return 0, temporaryFault("Trakt show lookup is missing corroborating identifiers")
@@ -230,7 +245,14 @@ func resolveScrobbleEpisode(ctx context.Context, client *apiClient, media *plugi
 		IDs    traktIDs `json:"ids"`
 	}
 	path := fmt.Sprintf("/shows/%d/seasons/%d/episodes/%d", show.IDs.Trakt, media.GetSeasonNumber(), media.GetEpisodeNumber())
-	_, _, fault := client.scrobbleLookup(ctx, path, nil, &episode)
+	status, _, fault := client.scrobbleLookup(ctx, path, nil, &episode)
+	if status == http.StatusNotFound {
+		return 0, invalidRequestFault("Trakt episode is missing from the verified show")
+	}
+	if fault == nil {
+		client.server.playbackLog(ctx, "lookup_episode", "season_present", episode.Season != nil, "episode_present", episode.Number != nil,
+			"season", episode.Season, "episode", episode.Number, "trakt", episode.IDs.Trakt, "tvdb", episode.IDs.TVDB, "tmdb", episode.IDs.TMDB)
+	}
 	if fault != nil {
 		return 0, fault
 	}
@@ -240,7 +262,9 @@ func resolveScrobbleEpisode(ctx context.Context, client *apiClient, media *plugi
 			return reject()
 		}
 	}
-	if conflictingIDs(traktIDsFrom(own), episode.IDs) {
+	expectedEpisode := traktIDsFrom(own)
+	expectedEpisode.Trakt, _ = positiveScrobbleID(own, "trakt")
+	if conflictingIDs(expectedEpisode, episode.IDs) {
 		return reject()
 	}
 	if episode.Season == nil || episode.Number == nil {
@@ -249,7 +273,7 @@ func resolveScrobbleEpisode(ctx context.Context, client *apiClient, media *plugi
 	if *episode.Season != int(media.GetSeasonNumber()) || *episode.Number != int(media.GetEpisodeNumber()) {
 		return reject()
 	}
-	if episode.IDs.Trakt <= 0 || !scrobbleIDsVerified(traktIDsFrom(own), episode.IDs) {
+	if episode.IDs.Trakt <= 0 || !episodeEvidence(expectedEpisode, episode.IDs) {
 		return 0, temporaryFault("Trakt episode lookup is missing corroborating identifiers")
 	}
 	return episode.IDs.Trakt, nil
@@ -264,8 +288,15 @@ func scrobbleIDsVerified(expected, actual traktIDs) bool {
 
 // An ID lookup must be unique across pages, not just on the returned page.
 func singleScrobbleLookupPage(header http.Header) bool {
+	// Trakt ID lookups can omit pagination metadata entirely for a short
+	// response. Callers require exactly one candidate after requesting limit 2;
+	// retain every identity and show-membership check before using that row.
+	// Partial metadata is not this compatibility case and must still validate.
+	if absentScrobblePagination(header) {
+		return true
+	}
 	// Search requests explicitly ask for page 1, limit 2, and require one row.
-	// Require every pagination field: absent metadata is not uniqueness evidence.
+	// When metadata is supplied, require every field to agree.
 	for key, want := range map[string]int{"X-Pagination-Page": 1, "X-Pagination-Page-Count": 1, "X-Pagination-Item-Count": 1} {
 		if n, ok := scrobbleHeaderInt(header, key); !ok || n != want {
 			return false
@@ -273,6 +304,15 @@ func singleScrobbleLookupPage(header http.Header) bool {
 	}
 	limit, ok := scrobbleHeaderInt(header, "X-Pagination-Limit")
 	return ok && limit > 0
+}
+
+func absentScrobblePagination(header http.Header) bool {
+	for _, key := range []string{"X-Pagination-Page", "X-Pagination-Page-Count", "X-Pagination-Item-Count", "X-Pagination-Limit"} {
+		if len(header.Values(key)) != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func scrobbleHeaderInt(header http.Header, key string) (int, bool) {
@@ -310,7 +350,9 @@ func validateScrobbleIdentity(media *pluginv1.WatchSyncMedia, payload map[string
 	}
 	sent := payload["episode"].(map[string]any)["ids"].(map[string]int)
 	expected := traktIDs{Trakt: sent["trakt"], TVDB: sent["tvdb"]}
-	if conflictingIDs(expected, episode.IDs) {
+	original := traktIDsFrom(media.GetExternalIds())
+	original.Trakt, _ = positiveScrobbleID(media.GetExternalIds(), "trakt")
+	if conflictingIDs(original, episode.IDs) || conflictingIDs(expected, episode.IDs) {
 		return scrobbleMismatch
 	}
 	if !scrobbleIDsVerified(expected, episode.IDs) {
@@ -318,4 +360,12 @@ func validateScrobbleIdentity(media *pluginv1.WatchSyncMedia, payload map[string
 	}
 	// Direct IDs are authoritative across differing provider episode numbering.
 	return scrobbleVerified
+}
+
+// Start/pause retries update progress; they have no completed-viewing receipt.
+func unconfirmedScrobbleFault(stopping bool) *pluginv1.WatchSyncFault {
+	if stopping {
+		return uncertainViewingFault()
+	}
+	return temporaryFault("Trakt playback response is unconfirmed; no watched completion established")
 }

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Provider item keys are stored by the host for every synced item. They must
@@ -104,13 +103,6 @@ func localPlayKey(kind string, own, series map[string]string, season, episode in
 	default:
 		return ""
 	}
-}
-
-// playMatchKey identifies a play for history de-duplication: the item kind
-// and key, and the watch time at Trakt's precision. Trakt stores watched_at to
-// the minute. The kind keeps a movie's TMDB id apart from an episode's.
-func playMatchKey(kind, itemKey string, watchedAt time.Time) string {
-	return kind + "|" + itemKey + "|" + watchedAt.UTC().Truncate(time.Minute).Format(time.RFC3339)
 }
 
 func idsFromProviderItemKey(key string) traktIDs {

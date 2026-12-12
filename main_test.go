@@ -1,11 +1,16 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"reflect"
 	"testing"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 	"github.com/Silo-Server/silo-plugin-sdk/pkg/pluginsdk/manifest"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 func loadManifest(t *testing.T) *pluginv1.PluginManifest {
@@ -17,20 +22,23 @@ func loadManifest(t *testing.T) *pluginv1.PluginManifest {
 	return parsed
 }
 
-// The host registers the plugin under the provider key Silo's built-in Trakt
-// provider used, so the identity must match it.
+// Keep the existing community installation and capability identities. Changing
+// display text must not redirect saved connections to another provider key.
 func TestManifestIdentifiesTheTraktProvider(t *testing.T) {
 	t.Parallel()
 	parsed := loadManifest(t)
-	if parsed.GetPluginId() != "silo.watchprovider.trakt" || parsed.GetCategory() != "Watch Providers" {
+	if parsed.GetPluginId() != "silo.watchprovider.trakt.test" || parsed.GetCategory() != "Watch Providers" {
 		t.Fatalf("plugin = %q in %q", parsed.GetPluginId(), parsed.GetCategory())
+	}
+	if parsed.GetPresentation().GetDisplayName() != "Trakt Watch Provider" {
+		t.Fatalf("presentation name = %q", parsed.GetPresentation().GetDisplayName())
 	}
 	capabilities := parsed.GetCapabilities()
 	if len(capabilities) != 1 {
 		t.Fatalf("capabilities = %d, want 1", len(capabilities))
 	}
 	capability := capabilities[0]
-	if capability.GetType() != "watch_sync_provider.v1" || capability.GetId() != "trakt" || capability.GetDisplayName() != "Trakt" {
+	if capability.GetType() != "watch_sync_provider.v1" || capability.GetId() != "trakt-test" || capability.GetDisplayName() != "Trakt Watch Provider" {
 		t.Fatalf("capability = %q %q %q", capability.GetType(), capability.GetId(), capability.GetDisplayName())
 	}
 	if len(capability.GetConfigSchema()) != 0 {
@@ -95,7 +103,7 @@ func TestManifestAdvertisesTheBuiltInCapabilities(t *testing.T) {
 func TestManifestDeclaresTheTraktAppConfig(t *testing.T) {
 	t.Parallel()
 	schemas := loadManifest(t).GetGlobalConfigSchema()
-	if len(schemas) != 1 || schemas[0].GetKey() != "app" || !schemas[0].GetRequired() {
+	if len(schemas) != 2 || schemas[0].GetKey() != "app" || !schemas[0].GetRequired() {
 		t.Fatalf("global config = %v", schemas)
 	}
 	fields := map[string]*pluginv1.AdminFormField{}
@@ -105,10 +113,94 @@ func TestManifestDeclaresTheTraktAppConfig(t *testing.T) {
 	if id := fields["client_id"]; id == nil || id.GetSecret() || id.GetControl() == pluginv1.AdminFormControl_ADMIN_FORM_CONTROL_PASSWORD || !id.GetRequired() {
 		t.Fatalf("client_id field = %v", id)
 	}
-	if secret := fields["client_secret"]; secret == nil || !secret.GetSecret() || !secret.GetRequired() {
+	if secret := fields["client_secret"]; secret == nil || !secret.GetSecret() || secret.GetRequired() {
 		t.Fatalf("client_secret field = %v", secret)
 	}
 	if len(fields) != 2 {
+		t.Fatalf("fields = %v", fields)
+	}
+}
+
+type diagnosticSettingRecorder struct {
+	enabled bool
+	calls   int
+}
+
+func (r *diagnosticSettingRecorder) SetPlaybackDiagnostics(enabled bool) {
+	r.enabled = enabled
+	r.calls++
+}
+
+func TestRuntimeConfigureDiagnostics(t *testing.T) {
+	recorder := &diagnosticSettingRecorder{}
+	rt := &pluginRuntime{manifest: loadManifest(t), provider: recorder}
+	response, err := rt.GetManifest(context.Background(), &pluginv1.GetManifestRequest{})
+	if err != nil || response.GetManifest() != rt.manifest {
+		t.Fatalf("manifest = %v, %v", response, err)
+	}
+	entry := func(value any) *pluginv1.ConfigEntry {
+		v, err := structpb.NewStruct(map[string]any{"playback": value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &pluginv1.ConfigEntry{Key: "diagnostics", Value: v}
+	}
+	for _, tc := range []struct {
+		name    string
+		entries []*pluginv1.ConfigEntry
+		enabled bool
+		invalid bool
+	}{
+		{name: "absent defaults off"},
+		{name: "enable", entries: []*pluginv1.ConfigEntry{entry(true)}, enabled: true},
+		{name: "repeat enable", entries: []*pluginv1.ConfigEntry{entry(true)}, enabled: true},
+		{name: "string rejected", entries: []*pluginv1.ConfigEntry{entry("true")}, enabled: true, invalid: true},
+		{name: "null rejected", entries: []*pluginv1.ConfigEntry{entry(nil)}, enabled: true, invalid: true},
+		{name: "duplicates rejected", entries: []*pluginv1.ConfigEntry{entry(false), entry(true)}, enabled: true, invalid: true},
+		{name: "disable", entries: []*pluginv1.ConfigEntry{entry(false)}},
+		{name: "enable again", entries: []*pluginv1.ConfigEntry{entry(true)}, enabled: true},
+		{name: "empty object disables", entries: []*pluginv1.ConfigEntry{{Key: "diagnostics"}}},
+		{name: "enable before removal", entries: []*pluginv1.ConfigEntry{entry(true)}, enabled: true},
+		{name: "unrelated app entry resets omitted diagnostics", entries: []*pluginv1.ConfigEntry{{Key: "app"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := recorder.calls
+			_, err := rt.Configure(context.Background(), &pluginv1.ConfigureRequest{Config: tc.entries})
+			if tc.invalid {
+				if status.Code(err) != codes.InvalidArgument || recorder.calls != before {
+					t.Fatalf("invalid config changed state: %v", err)
+				}
+			} else if err != nil || recorder.calls != before+1 {
+				t.Fatalf("configure: %v", err)
+			}
+			if recorder.enabled != tc.enabled {
+				t.Fatalf("enabled = %v, want %v", recorder.enabled, tc.enabled)
+			}
+		})
+	}
+}
+
+func TestManifestDiagnosticsSettingIsOptionalBoolean(t *testing.T) {
+	setting := loadManifest(t).GetGlobalConfigSchema()[1]
+	if setting.GetKey() != "diagnostics" || setting.GetRequired() {
+		t.Fatalf("setting = %v", setting)
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Type    string
+			Default bool
+		}
+		AdditionalProperties bool
+	}
+	if err := json.Unmarshal([]byte(setting.GetJsonSchema()), &schema); err != nil {
+		t.Fatal(err)
+	}
+	field, ok := schema.Properties["playback"]
+	if !ok || field.Type != "boolean" || field.Default || schema.AdditionalProperties {
+		t.Fatalf("schema = %s", setting.GetJsonSchema())
+	}
+	fields := setting.GetAdminForm().GetFields()
+	if len(fields) != 1 || fields[0].GetKey() != "playback" || fields[0].GetControl() != pluginv1.AdminFormControl_ADMIN_FORM_CONTROL_SWITCH || fields[0].GetSecret() || fields[0].GetRequired() {
 		t.Fatalf("fields = %v", fields)
 	}
 }

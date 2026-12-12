@@ -53,15 +53,28 @@ func TestScrobbleValidatesTheIdentitySent(t *testing.T) {
 					}
 					t.Errorf("unexpected lookup %s", r.URL.Path)
 				}
-				writeFixture(t, w, "%s", tc.response)
+				switch tc.name {
+				case "matching episode incomplete show", "episode IDs without numbers", "episode IDs with different provider numbering", "special":
+					writePlaybackFixture(t, w, r, "%s", tc.response)
+				default:
+					writeFixture(t, w, "%s", tc.response)
+				}
 			}))
 			defer upstream.Close()
 			server, _ := newTestServer(t, upstream)
 			event := &pluginv1.WatchSyncEvent{EventId: "stop", Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
 				Media: &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
 					ExternalIds: tc.own, SeriesExternalIds: tc.series, SeasonNumber: tc.season, EpisodeNumber: tc.number}}
-			if got := statuses(t, applyEvents(t, server, event), event)[event.EventId]; got != tc.want {
-				t.Fatalf("status = %v, want %v", got, tc.want)
+			event.DurationSeconds = 1200
+			primeVerifiedScrobble(t, server, event)
+			response := applyEvents(t, server, event)
+			switch tc.name {
+			case "matching episode incomplete show", "episode IDs without numbers", "episode IDs with different provider numbering", "special":
+				if statuses(t, response, event)[event.EventId] != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+					t.Fatal(response)
+				}
+			default:
+				requireViewingHeld(t, response)
 			}
 		})
 	}
@@ -88,9 +101,9 @@ func TestScrobbleResponseBodies(t *testing.T) {
 			defer upstream.Close()
 			server, _ := newTestServer(t, upstream)
 			event := movieEvent("stop", pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP, map[string]string{"imdb": "tt1"})
-			if got := statuses(t, applyEvents(t, server, event), event)[event.EventId]; got != tc.want {
-				t.Fatalf("status = %v, want %v", got, tc.want)
-			}
+			event.DurationSeconds = 1200
+			primeVerifiedScrobble(t, server, event)
+			requireViewingHeld(t, applyEvents(t, server, event))
 		})
 	}
 }

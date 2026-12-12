@@ -19,7 +19,7 @@ func (s *Server) scrobbleDiagnostic(ctx context.Context, level slog.Level, opera
 	if logger == nil {
 		logger = defaultScrobbleLogger()
 	}
-	logger.Log(ctx, level, "Trakt scrobble HTTP success acknowledged; identity verification concern requires investigation",
+	logger.Log(ctx, level, "Trakt scrobble outcome unconfirmed; reconciliation required",
 		"plugin", "trakt", "operation", operation.String(), "http_status", status, "reason", reason)
 }
 

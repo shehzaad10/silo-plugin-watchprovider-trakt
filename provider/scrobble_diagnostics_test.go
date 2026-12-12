@@ -21,10 +21,10 @@ func (f diagnosticTransport) RoundTrip(r *http.Request) (*http.Response, error) 
 
 func TestScrobbleAcknowledgementDiagnostics(t *testing.T) {
 	for _, tc := range []struct{ name, body, level, reason string }{
-		{"verified", `{"episode":{"ids":{"tvdb":123}}}`, "", ""},
+		{"verified", `{"episode":{"ids":{"trakt":20,"tvdb":123}}}`, "", ""},
 		{"missing", `{}`, "WARN", "identity_unverifiable"},
-		{"malformed", `{"episode":{"ids":{"tvdb":123}},"private":"secret-title"`, "WARN", "identity_unverifiable"},
-		{"trailing", `{"episode":{"ids":{"tvdb":123}}} secret-title`, "WARN", "identity_unverifiable"},
+		{"malformed", `{"episode":{"ids":{"tvdb":123}},"private":"secret-title"`, "WARN", "delivery_unconfirmed"},
+		{"trailing", `{"episode":{"ids":{"tvdb":123}}} secret-title`, "WARN", "delivery_unconfirmed"},
 		{"episode conflict", `{"episode":{"ids":{"tvdb":456}},"private":"secret-title"}`, "ERROR", "identity_mismatch"},
 		{"series conflict", `{"show":{"ids":{"tvdb":999}},"episode":{"ids":{"tvdb":123}}}`, "ERROR", "identity_mismatch"},
 	} {
@@ -33,16 +33,28 @@ func TestScrobbleAcknowledgementDiagnostics(t *testing.T) {
 			posts := 0
 			server := NewServer(&http.Client{Transport: diagnosticTransport(func(r *http.Request) (*http.Response, error) {
 				posts++
-				return &http.Response{StatusCode: 201, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body)), Request: r}, nil
+				body := tc.body
+				if tc.name == "verified" {
+					body = playbackFixtureBody(t, r, "%s", body)
+				}
+				return &http.Response{StatusCode: 201, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}, "test").WithLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
 			event := reviewScrobbleEvent()
 			event.EventId = "secret-event"
 			event.PlaybackSessionId = "secret-session"
 			event.WatchHistoryId = "secret-history"
 			event.Media.Title = "secret-title"
+			primeVerifiedScrobble(t, server, event)
 			response := applyEvents(t, server, event)
-			if response.GetFault() != nil || len(response.Results) != 1 || response.Results[0].GetFault() != nil || response.Results[0].Status != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED || posts != 1 {
-				t.Fatalf("response=%v posts=%d", response, posts)
+			if tc.name == "verified" {
+				if statuses(t, response, event)[event.EventId] != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+					t.Fatal(response)
+				}
+			} else {
+				requireViewingHeld(t, response)
+			}
+			if posts != 1 {
+				t.Fatalf("posts=%d", posts)
 			}
 			if tc.level == "" {
 				if logs.Len() != 0 {
@@ -96,13 +108,11 @@ func TestScrobbleMismatchInvalidatesResolvedCacheAfterAcknowledgement(t *testing
 	server.pages = newCredentialLimiter(time.Nanosecond, 100)
 	event := reviewScrobbleEvent()
 	event.Media.ExternalIds = map[string]string{"trakt": "20", "tvdb": "123"}
+	event.Media.SeriesExternalIds = nil
 	for range 2 {
-		response := applyEvents(t, server, event)
-		if got := statuses(t, response, event)[event.EventId]; got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
-			t.Fatalf("status=%v", got)
-		}
+		requireViewingHeld(t, applyEvents(t, server, event))
 	}
-	if reads != 2 || posts != 2 || strings.Count(logs.String(), `"reason":"identity_mismatch"`) != 2 {
+	if reads != 1 || posts != 1 || strings.Count(logs.String(), `"reason":"identity_mismatch"`) != 1 {
 		t.Fatalf("reads=%d posts=%d logs=%s", reads, posts, logs.String())
 	}
 }
@@ -151,10 +161,13 @@ func TestScrobbleMalformedSuccessAcrossLifecycle(t *testing.T) {
 				})}, "test").WithLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
 				event := reviewScrobbleEvent()
 				event.Operation = operation
+				primeVerifiedScrobble(t, server, event)
 				response := applyEvents(t, server, event)
-				if got := statuses(t, response, event)[event.EventId]; got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED || response.Results[0].Fault != nil || !strings.Contains(logs.String(), `"level":"WARN"`) {
-					t.Fatalf("response=%v logs=%s", response, logs.String())
+				requireViewingHeld(t, response)
+				if !strings.Contains(logs.String(), `"level":"WARN"`) {
+					t.Fatal("missing warning")
 				}
+
 			})
 		}
 	}
@@ -164,8 +177,7 @@ func TestScrobbleAmbiguousDeliveryReturnsRetryResult(t *testing.T) {
 	var logs bytes.Buffer
 	server := NewServer(&http.Client{Transport: scrobbleFailingTransport{}}, "test").WithLogger(slog.New(slog.NewJSONHandler(&logs, nil)))
 	event := reviewScrobbleEvent()
+	primeVerifiedScrobble(t, server, event)
 	response := applyEvents(t, server, event)
-	if got := statuses(t, response, event)[event.EventId]; got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY || response.Results[0].GetFault().GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
-		t.Fatalf("response=%v", response)
-	}
+	requireViewingHeld(t, response)
 }

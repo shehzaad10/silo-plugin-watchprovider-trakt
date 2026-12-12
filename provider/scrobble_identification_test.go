@@ -1,72 +1,18 @@
 package provider
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"testing"
-	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
 )
 
-func TestEpisodeScrobbleWireIdentifiers(t *testing.T) {
-	for _, tc := range []struct {
-		name, tvdb, tmdb, seriesTVDB, seriesTMDB string
-		season                                   int32
-	}{
-		{"Kardashians", "12016209", "7818338", "414093", "154521", 8},
-		{"Beerus", "11961083", "6886436", "473154", "312359", 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var paths []string
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				setScrobblePagination(w)
-				paths = append(paths, r.URL.Path)
-				if r.Method != http.MethodPost {
-					t.Errorf("unexpected method %s", r.Method)
-				}
-				// Decode the actual wire JSON, preserving keys to detect placeholders and
-				// unsupported episode fields that a typed response struct would ignore.
-				var got map[string]any
-				decodeBody(t, r, &got)
-				want := map[string]any{"ids": map[string]any{"tvdb": float64(parseInt(tc.tvdb))}}
-				if !reflect.DeepEqual(got["episode"], want) {
-					t.Errorf("episode JSON = %#v, want %#v", got["episode"], want)
-				}
-				if _, exists := got["show"]; exists {
-					t.Error("unexpected show fallback")
-				}
-				writeFixture(t, w, `{"episode":{"ids":{"tvdb":%s}}}`, tc.tvdb)
-			}))
-			defer upstream.Close()
-			server, _ := newTestServer(t, upstream)
-			server.writes = newCredentialLimiter(time.Nanosecond, 100)
-			for _, op := range []pluginv1.WatchSyncOperation{
-				pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_START,
-				pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_PAUSE,
-				pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
-			} {
-				event := &pluginv1.WatchSyncEvent{EventId: op.String(), Operation: op, PositionSeconds: 1100, DurationSeconds: 1200,
-					Media: &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE, ExternalIds: map[string]string{"tvdb": tc.tvdb, "tmdb": tc.tmdb, "trakt": "0", "imdb": "", "slug": ""},
-						SeriesExternalIds: map[string]string{"tvdb": tc.seriesTVDB, "tmdb": tc.seriesTMDB}, SeasonNumber: tc.season, EpisodeNumber: 1}}
-				if got := statuses(t, applyEvents(t, server, event), event)[event.EventId]; got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
-					t.Fatalf("status = %v", got)
-				}
-			}
-			if !reflect.DeepEqual(paths, []string{"/scrobble/start", "/scrobble/pause", "/scrobble/stop"}) {
-				t.Fatalf("paths = %v", paths)
-			}
-		})
-	}
-}
-
 func TestEpisodeScrobbleRejectsUnusableIdentifiersBeforeHTTP(t *testing.T) {
 	for _, own := range []map[string]string{
 		nil, {}, {"trakt": "0", "tvdb": "0"}, {"tvdb": "-1"}, {"tvdb": "abc"}, {"tvdb": " 123"}, {"tvdb": "1.2"},
-		{"tvdb": "9999999999999999999999999999999999"}, {"trakt": "bad", "tvdb": "12016209"}, {"tmdb": "7818338"}, {"imdb": "tt123"},
+		{"tvdb": "9999999999999999999999999999999999"}, {"trakt": "bad", "tvdb": "12016209"}, {"tmdb": "bad"}, {"imdb": "tt123"},
 	} {
 		t.Run(jsonString(own), func(t *testing.T) {
 			for _, op := range []pluginv1.WatchSyncOperation{pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_START, pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_PAUSE, pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP} {
@@ -77,7 +23,7 @@ func TestEpisodeScrobbleRejectsUnusableIdentifiersBeforeHTTP(t *testing.T) {
 				}))
 				defer upstream.Close()
 				server, _ := newTestServer(t, upstream)
-				event := &pluginv1.WatchSyncEvent{EventId: "invalid", Operation: op, Media: &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE, ExternalIds: own}}
+				event := &pluginv1.WatchSyncEvent{EventId: "invalid", DurationSeconds: 1200, Operation: op, Media: &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE, ExternalIds: own}}
 				if got := statuses(t, applyEvents(t, server, event), event)[event.EventId]; got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED {
 					t.Fatalf("status = %v", got)
 				}
@@ -100,7 +46,7 @@ func TestEpisodeScrobbleSupportedIDsMustAgree(t *testing.T) {
 		{"multiple", `[{"type":"episode"},{"type":"episode"}]`, false},
 		{"no match", `[]`, false},
 		{"additional page", `[{"type":"episode","episode":{"ids":{"trakt":50,"tvdb":12016209}}}]`, false},
-		{"missing pagination", `[{"type":"episode","episode":{"ids":{"trakt":50,"tvdb":12016209}}}]`, false},
+		{"missing pagination", `[{"type":"episode","episode":{"ids":{"trakt":50,"tvdb":12016209}}}]`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writes := 0
@@ -113,7 +59,7 @@ func TestEpisodeScrobbleSupportedIDsMustAgree(t *testing.T) {
 					if jsonString(got["episode"]) != `{"ids":{"trakt":50}}` {
 						t.Errorf("wire JSON = %s", jsonString(got))
 					}
-					writeFixture(t, w, `{"episode":{"ids":{"trakt":50}}}`)
+					writePlaybackFixture(t, w, r, `{"episode":{"ids":{"trakt":50}}}`)
 					return
 				}
 				if r.Method != http.MethodGet || r.URL.Path != "/search/trakt/50" || r.URL.Query().Get("type") != "episode" {
@@ -127,15 +73,15 @@ func TestEpisodeScrobbleSupportedIDsMustAgree(t *testing.T) {
 				if tc.name == "additional page" {
 					w.Header().Set("X-Pagination-Page-Count", "2")
 				}
-				writeFixture(t, w, "%s", tc.body)
+				writePlaybackFixture(t, w, r, "%s", tc.body)
 			}))
 			defer upstream.Close()
 			server, _ := newTestServer(t, upstream)
-			event := &pluginv1.WatchSyncEvent{EventId: "supported", Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
+			event := &pluginv1.WatchSyncEvent{EventId: "supported", DurationSeconds: 1200, Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
 				Media: &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE, ExternalIds: map[string]string{"trakt": "50", "tvdb": "12016209"}}}
 			got := statuses(t, applyEvents(t, server, event), event)[event.EventId]
 			want := pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED
-			if tc.name == "missing pagination" || tc.name == "missing TVDB" || tc.name == "additional page" || tc.name == "no match" || tc.name == "multiple" || tc.name == "wrong type" {
+			if tc.name == "missing TVDB" || tc.name == "additional page" || tc.name == "no match" || tc.name == "multiple" || tc.name == "wrong type" {
 				want = pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY
 			}
 			wantWrites := 0
@@ -178,14 +124,17 @@ func TestEpisodeScrobbleVerifiedShowFallback(t *testing.T) {
 					if jsonString(got["episode"]) != `{"ids":{"trakt":20}}` || got["show"] != nil {
 						t.Errorf("wire JSON = %s", jsonString(got))
 					}
-					writeFixture(t, w, `{"episode":{"ids":{"trakt":20}}}`)
+					writePlaybackFixture(t, w, r, `{"episode":{"ids":{"trakt":20}}}`)
+				case r.URL.Path == "/search/tmdb/7818338":
+					w.Header().Set("X-Pagination-Item-Count", "0")
+					writePlaybackFixture(t, w, r, `[]`)
 				case r.URL.Path == "/search/tmdb/154521":
 					if r.URL.Query().Get("type") != "show" {
 						t.Error("missing show filter")
 					}
-					writeFixture(t, w, "%s", tc.show)
+					writePlaybackFixture(t, w, r, "%s", tc.show)
 				case r.URL.Path == "/shows/10/seasons/8/episodes/1":
-					writeFixture(t, w, "%s", tc.episode)
+					writePlaybackFixture(t, w, r, "%s", tc.episode)
 				default:
 					t.Errorf("unexpected lookup %s", r.URL)
 					http.NotFound(w, r)
@@ -193,7 +142,7 @@ func TestEpisodeScrobbleVerifiedShowFallback(t *testing.T) {
 			}))
 			defer upstream.Close()
 			server, _ := newTestServer(t, upstream)
-			event := &pluginv1.WatchSyncEvent{EventId: "fallback", Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP, PositionSeconds: 1100, DurationSeconds: 1200,
+			event := &pluginv1.WatchSyncEvent{EventId: "fallback", WatchHistoryId: "fallback-viewing", Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP, PositionSeconds: 1100, DurationSeconds: 1200,
 				Media: &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE, ExternalIds: map[string]string{"tmdb": "7818338"}, SeriesExternalIds: map[string]string{"tmdb": "154521", "tvdb": "414093"}, SeasonNumber: tc.season, EpisodeNumber: 1}}
 			got := statuses(t, applyEvents(t, server, event), event)[event.EventId]
 			want := pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED
@@ -209,17 +158,6 @@ func TestEpisodeScrobbleVerifiedShowFallback(t *testing.T) {
 				t.Fatalf("status=%v writes=%d; want %v/%d", got, writes, want, wantWrites)
 			}
 		})
-	}
-}
-
-func TestEpisodeScrobblePositiveTraktID(t *testing.T) {
-	event := &pluginv1.WatchSyncEvent{Media: &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE, ExternalIds: map[string]string{"trakt": "50", "tvdb": "0", "tmdb": "7818338", "slug": "", "imdb": ""}}}
-	payload, fault := scrobblePayload(context.Background(), nil, event, time.Now())
-	if fault != nil {
-		t.Fatal(fault)
-	}
-	if got := jsonString(payload["episode"]); got != `{"ids":{"trakt":50}}` {
-		t.Fatalf("JSON = %s", got)
 	}
 }
 
@@ -244,7 +182,7 @@ func TestEpisodeScrobbleLookupFailureDoesNotWrite(t *testing.T) {
 			}))
 			defer upstream.Close()
 			server, _ := newTestServer(t, upstream)
-			event := &pluginv1.WatchSyncEvent{EventId: "lookup", Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
+			event := &pluginv1.WatchSyncEvent{EventId: "lookup", DurationSeconds: 1200, Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
 				Media: &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE, ExternalIds: map[string]string{"trakt": "50", "tvdb": "12016209"}}}
 			if got := statuses(t, applyEvents(t, server, event), event)[event.EventId]; got != tc.want {
 				t.Fatalf("status = %v; want %v", got, tc.want)

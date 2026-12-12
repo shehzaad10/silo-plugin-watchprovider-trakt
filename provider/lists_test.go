@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -333,6 +334,7 @@ func TestScrobblePayloadPreservesMovieBehavior(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 5, 4, 23, 30, 0, 0, time.FixedZone("EDT", -4*60*60))
 	movie := movieEvent("m", pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_START, map[string]string{"imdb": "tt1", "tmdb": "2"})
+	movie.DurationSeconds = 1200
 	for name, tc := range map[string]struct {
 		event *pluginv1.WatchSyncEvent
 		want  string
@@ -351,36 +353,34 @@ func TestScrobblePayloadPreservesMovieBehavior(t *testing.T) {
 }
 
 func TestScrobbleMapsTraktAnswers(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name   string
-		status int
-		want   pluginv1.WatchSyncApplyStatus
-	}{
-		{"recorded", http.StatusCreated, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED},
-		// Trakt refuses to scrobble the same item twice in a row.
-		{"already scrobbled", http.StatusConflict, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_NO_CHANGE},
-		{"unknown item", http.StatusNotFound, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED},
-		{"outage", http.StatusServiceUnavailable, pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			var paths []string
+	for _, status := range []int{201, 409, 404, 503} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			posts := 0
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				paths = append(paths, r.URL.Path)
-				w.WriteHeader(tc.status)
-				_, _ = w.Write([]byte(`{"watched_at":"2026-05-04T12:00:00.000Z","expires_at":"2026-05-04T13:00:00.000Z"}`))
+				posts++
+				w.WriteHeader(status)
+				writePlaybackFixture(t, w, r, `{}`)
 			}))
 			defer upstream.Close()
 			server, _ := newTestServer(t, upstream)
-
-			event := movieEvent("scrobble:stop:session-1", pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP, map[string]string{"imdb": "tt1"})
+			event := movieEvent("stop", pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP, map[string]string{"imdb": "tt1"})
 			event.PositionSeconds, event.DurationSeconds, event.Completed = 5400, 6000, true
-			if got := statuses(t, applyEvents(t, server, event), event); got[event.GetEventId()] != tc.want {
-				t.Fatalf("status = %v, want %v", got[event.GetEventId()], tc.want)
+			response := applyEvents(t, server, event)
+			switch status {
+			case 201:
+				if statuses(t, response, event)[event.EventId] != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
+					t.Fatal(response)
+				}
+			case 404:
+				if statuses(t, response, event)[event.EventId] != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_REJECTED {
+					t.Fatal(response)
+				}
+			default:
+				requireViewingHeld(t, response)
+				requireViewingHeld(t, applyEvents(t, server, event))
 			}
-			if !reflect.DeepEqual(paths, []string{"/scrobble/stop"}) {
-				t.Fatalf("paths = %v", paths)
+			if posts != 1 {
+				t.Fatalf("posts=%d", posts)
 			}
 		})
 	}

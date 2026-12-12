@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
@@ -12,7 +13,7 @@ import (
 )
 
 const (
-	capabilityID = "trakt"
+	capabilityID = "trakt-test"
 
 	// Install-wide Trakt API app credentials, from the "app" global config.
 	configClientID     = "app.client_id"
@@ -24,16 +25,17 @@ const (
 	syncBudget         = 90 * time.Second
 	syncDeadlineMargin = 10 * time.Second
 
-	notConfiguredMessage = "Trakt is not set up on this server: an administrator must enter the Trakt app's client ID and client secret in the plugin settings"
+	notConfiguredMessage = "Trakt is not set up on this server: an administrator must enter the Trakt app's client ID in the plugin settings"
 	timeLimitMessage     = "Trakt sync time limit reached; the event will be retried"
 )
 
 // Server implements the watch-sync provider for Trakt. It keeps no state
-// between RPCs except request pacing and bounded, short-lived identity resolutions.
+// between RPCs except pacing, identity resolutions and bounded process-local viewing receipts.
 type Server struct {
 	pluginv1.UnimplementedWatchSyncProviderServer
 	http      *http.Client
 	logger    *slog.Logger
+	playback  atomic.Pointer[playbackDiagnostics]
 	baseURL   string
 	userAgent string
 	// writes paces authenticated writes per access token; pages paces paged
@@ -41,6 +43,7 @@ type Server struct {
 	writes    *credentialLimiter
 	pages     *credentialLimiter
 	scrobbles scrobbleResolutionCache
+	viewings  viewingReceipts
 	// responseBytes bounds the encoded items of one ListRemoteState response.
 	responseBytes int
 	// sleep and now are replaced by tests.
@@ -113,8 +116,17 @@ type appConfig struct {
 	clientSecret string
 }
 
+// oauthBody preserves configured secrets and omits absent secrets entirely.
+func (a appConfig) oauthBody(fields map[string]string) map[string]string {
+	fields["client_id"] = a.clientID
+	if a.clientSecret != "" {
+		fields["client_secret"] = a.clientSecret
+	}
+	return fields
+}
+
 // appConfigFrom reads the Trakt app credentials. The host sends the public
-// client ID in values and the secret in secret_values; either map is accepted.
+// client ID in values and the optional secret in secret_values; either map is accepted.
 func appConfigFrom(config *pluginv1.WatchSyncProviderConfig) (appConfig, *pluginv1.WatchSyncFault) {
 	lookup := func(key string) string {
 		if value := strings.TrimSpace(config.GetValues()[key]); value != "" {
@@ -123,7 +135,7 @@ func appConfigFrom(config *pluginv1.WatchSyncProviderConfig) (appConfig, *plugin
 		return strings.TrimSpace(config.GetSecretValues()[key])
 	}
 	app := appConfig{clientID: lookup(configClientID), clientSecret: lookup(configClientSecret)}
-	if app.clientID == "" || app.clientSecret == "" {
+	if app.clientID == "" {
 		return appConfig{}, newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_PERMISSION_DENIED, notConfiguredMessage)
 	}
 	return app, nil
@@ -152,6 +164,10 @@ func (s *Server) authenticatedClient(auth *pluginv1.WatchSyncAuthenticatedContex
 	client.token = strings.TrimSpace(auth.GetCredentials().GetAccessToken())
 	if client.token == "" {
 		return nil, invalidRequestFault("Trakt access token is required")
+	}
+	client.receiptScope, fault = credentialViewingScope(auth.GetCredentials())
+	if fault != nil {
+		return nil, fault
 	}
 	return client, nil
 }
@@ -218,21 +234,34 @@ func (s *Server) RefreshCredentials(ctx context.Context, req *pluginv1.WatchSync
 		return &pluginv1.WatchSyncCredentialResponse{Fault: newFault(pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_INVALID_CREDENTIAL,
 			"The Trakt connection has no refresh token; reconnect Trakt")}, nil
 	}
+	scope, fault := credentialViewingScope(auth.GetCredentials())
+	if fault != nil {
+		return &pluginv1.WatchSyncCredentialResponse{Fault: fault}, nil
+	}
 	ctx, cancel, _ := s.window(ctx)
 	defer cancel()
 	var token traktToken
-	if _, _, fault := client.do(ctx, http.MethodPost, "/oauth/token", nil, map[string]string{
-		"refresh_token": refreshToken,
-		"client_id":     client.app.clientID,
-		"client_secret": client.app.clientSecret,
-		"grant_type":    "refresh_token",
-	}, &token); fault != nil {
+	if _, _, fault := client.do(ctx, http.MethodPost, "/oauth/token", nil, client.app.oauthBody(map[string]string{
+		"refresh_token": refreshToken, "grant_type": "refresh_token",
+	}), &token); fault != nil {
 		return &pluginv1.WatchSyncCredentialResponse{Fault: fault}, nil
 	}
 	credentials := s.credentials(token, refreshToken)
 	if credentials == nil {
 		return &pluginv1.WatchSyncCredentialResponse{Fault: temporaryFault("Trakt returned no access token")}, nil
 	}
+	// Preserve the old namespace, not the old token, across credential rotation.
+	// The host persists these attributes with the authoritative replacement.
+	credentials.SecretAttributes = make(map[string]string, len(auth.GetCredentials().GetSecretAttributes())+1)
+	for key, value := range auth.GetCredentials().GetSecretAttributes() {
+		credentials.SecretAttributes[key] = value
+	}
+	if strings.TrimSpace(auth.GetCredentials().GetAccessToken()) == "" && auth.GetCredentials().GetSecretAttributes()[viewingScopeAttribute] == "" {
+		// Without an old token there could be no earlier authenticated write.
+		// Avoid assigning every such account the hash of an empty token.
+		scope = tokenViewingScope(credentials.GetAccessToken())
+	}
+	credentials.SecretAttributes[viewingScopeAttribute] = scope
 	return &pluginv1.WatchSyncCredentialResponse{Credentials: credentials}, nil
 }
 
@@ -256,7 +285,9 @@ func (s *Server) credentials(token traktToken, previousRefresh string) *pluginv1
 	return credentials
 }
 
-func (s *Server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest) (*pluginv1.WatchSyncApplyEventsResponse, error) {
+func (s *Server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEventsRequest) (response *pluginv1.WatchSyncApplyEventsResponse, err error) {
+	s.diagnoseIncoming(ctx, req.GetEvents())
+	defer func() { s.diagnoseResults(ctx, req.GetEvents(), response) }()
 	client, fault := s.authenticatedClient(req.GetContext())
 	if fault != nil {
 		return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
@@ -274,7 +305,14 @@ func (s *Server) ApplyEvents(ctx context.Context, req *pluginv1.WatchSyncApplyEv
 			break
 		}
 		if fault := s.applyGroup(ctx, client, stopAt, events[start:end], results[start:end]); fault != nil {
-			return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
+			if fault.GetCode() != pluginv1.WatchSyncFaultCode_WATCH_SYNC_FAULT_CODE_TEMPORARY {
+				return &pluginv1.WatchSyncApplyEventsResponse{Fault: fault}, nil
+			}
+			for index := start; index < end; index++ {
+				if results[index] == nil {
+					results[index] = resultFromFault(events[index].GetEventId(), fault)
+				}
+			}
 		}
 		start = end
 	}
@@ -343,7 +381,7 @@ func (s *Server) applyGroup(ctx context.Context, client *apiClient, stopAt time.
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_WATCHED:
 		return s.applyWatched(ctx, client, stopAt, group)
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_MARK_UNWATCHED:
-		return applyUnwatched(ctx, client, group)
+		return s.applyUnwatched(ctx, client, group)
 	case pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_ADD_FAVORITE,
 		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_REMOVE_FAVORITE,
 		pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_ADD_TO_WATCHLIST,

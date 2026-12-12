@@ -43,6 +43,8 @@ type apiClient struct {
 	server *Server
 	app    appConfig
 	token  string
+	// Stable across refreshes issued by this plugin; transient RPC data only.
+	receiptScope string
 }
 
 // do sends one Trakt request and decodes a successful JSON response into out.
@@ -53,7 +55,8 @@ func (c *apiClient) do(ctx context.Context, method, path string, query url.Value
 	return c.doRequest(ctx, method, path, query, payload, out, false)
 }
 
-func (c *apiClient) doRequest(ctx context.Context, method, path string, query url.Values, payload, out any, paceRead bool) (int, http.Header, *pluginv1.WatchSyncFault) {
+func (c *apiClient) doRequest(ctx context.Context, method, path string, query url.Values, payload, out any, paceRead bool) (status int, header http.Header, fault *pluginv1.WatchSyncFault) {
+	defer func() { c.server.diagnoseHTTP(ctx, "http_outcome", method, path, status, header, fault) }()
 	var body []byte
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
@@ -77,6 +80,7 @@ func (c *apiClient) doRequest(ctx context.Context, method, path string, query ur
 			}
 		}
 		result, fault := c.roundTrip(ctx, method, path, query, body, out)
+		c.server.diagnoseHTTP(ctx, "http_attempt", method, path, result.status, result.header, fault)
 		if fault != nil {
 			return result.status, result.header, fault
 		}
@@ -152,6 +156,7 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path string, query ur
 	if ctx.Err() != nil {
 		return httpResult{}, deadlineFault()
 	}
+	markDispatch(ctx)
 	resp, err := c.server.http.Do(req)
 	if err != nil {
 		if method == http.MethodPost && strings.HasPrefix(path, "/scrobble/") {
@@ -169,24 +174,21 @@ func (c *apiClient) roundTrip(ctx context.Context, method, path string, query ur
 		result.errorBody, _ = io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return result, nil
 	}
-	if out != nil && resp.StatusCode != http.StatusNoContent {
-		decoder := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes))
-		if err := decoder.Decode(out); err != nil {
-			if err == io.EOF && strings.HasPrefix(path, "/scrobble/") {
-				return result, nil
+	if out != nil {
+		if path == historyPath || strings.HasPrefix(path, "/scrobble/") {
+			if err := decodeWriteResponse(resp.Body, out); err != nil {
+				return result, temporaryFault("Trakt returned an unreadable write response")
 			}
-			if ctx.Err() != nil {
-				return result, deadlineFault()
-			}
-			return result, temporaryFault("Trakt returned an unreadable response")
-		}
-		if strings.HasPrefix(path, "/scrobble/") {
-			var trailing json.RawMessage
-			if err := decoder.Decode(&trailing); err != io.EOF {
+		} else if resp.StatusCode != http.StatusNoContent {
+			if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(out); err != nil {
+				if ctx.Err() != nil {
+					return result, deadlineFault()
+				}
 				return result, temporaryFault("Trakt returned an unreadable response")
 			}
 		}
 	}
+
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody))
 	return result, nil
 }

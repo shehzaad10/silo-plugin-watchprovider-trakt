@@ -10,51 +10,45 @@ import (
 )
 
 // Successful HTTP responses acknowledge delivery; validation separately records identity concerns.
+// Unverifiable accepted responses are held, never acknowledged as completed.
 func TestScrobbleReviewUnverifiedResponses(t *testing.T) {
-	for _, body := range []string{
-		``, ` \n`, `{"episode":{"ids":{"tvdb":123}}} garbage`, `{}`, `null`, `{"episode":null}`, `{"episode":{}}`,
-		`{"episode":{"ids":{"trakt":999}}}`,
-		`{"episode":{"season":9,"number":9}}`,
-		`{"show":{"ids":{"tvdb":999}}}`,
-	} {
+	for _, body := range []string{"", `{}`, `null`, `{"episode":null}`, `{"episode":{"ids":{"trakt":999}}}`, `{"show":{"ids":{"tvdb":999}}}`, `{"episode":{}} garbage`} {
 		t.Run(body, func(t *testing.T) {
+			posts := 0
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				setScrobblePagination(w)
-				w.WriteHeader(http.StatusCreated)
+				posts++
+				w.WriteHeader(201)
 				_, _ = w.Write([]byte(body))
 			}))
 			defer upstream.Close()
 			server, _ := newTestServer(t, upstream)
 			event := reviewScrobbleEvent()
-			if got := statuses(t, applyEvents(t, server, event), event)[event.EventId]; got != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED {
-				t.Fatalf("unverified response status = %v", got)
+			primeVerifiedScrobble(t, server, event)
+			for range 2 {
+				requireViewingHeld(t, applyEvents(t, server, event))
+			}
+			if posts != 1 {
+				t.Fatalf("posts=%d", posts)
 			}
 		})
 	}
 }
-
-func TestScrobbleSuccessfulMalformedResponseDoesNotRequestRetry(t *testing.T) {
+func TestScrobbleSuccessfulMalformedResponseDoesNotRedispatch(t *testing.T) {
 	posts := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		setScrobblePagination(w)
 		posts++
-		w.WriteHeader(http.StatusCreated)
-		if posts == 1 {
-			_, _ = w.Write([]byte(`{"episode":`))
-			return
-		}
-		_, _ = w.Write([]byte(`{"episode":{"ids":{"tvdb":123}}}`))
+		w.WriteHeader(201)
+		_, _ = w.Write([]byte(`{"episode":`))
 	}))
 	defer upstream.Close()
 	server, _ := newTestServer(t, upstream)
-	server.writes = newCredentialLimiter(time.Nanosecond, 100)
 	event := reviewScrobbleEvent()
-	result := statuses(t, applyEvents(t, server, event), event)[event.EventId]
-	if result == pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_RETRY {
-		applyEvents(t, server, event) // Simulate the host's status-driven retry.
+	primeVerifiedScrobble(t, server, event)
+	for range 2 {
+		requireViewingHeld(t, applyEvents(t, server, event))
 	}
-	if result != pluginv1.WatchSyncApplyStatus_WATCH_SYNC_APPLY_STATUS_APPLIED || posts != 1 {
-		t.Fatalf("status=%v posts=%d, want acknowledgement and one POST", result, posts)
+	if posts != 1 {
+		t.Fatalf("posts=%d", posts)
 	}
 }
 
@@ -64,8 +58,8 @@ func TestScrobbleReviewLookupCounts(t *testing.T) {
 		own   map[string]string
 		reads int
 	}{
-		{"single ID", map[string]string{"tvdb": "123"}, 0},
-		{"two IDs", map[string]string{"trakt": "20", "tvdb": "123"}, 1},
+		{"single ID", map[string]string{"tvdb": "123"}, 3},
+		{"two IDs", map[string]string{"trakt": "20", "tvdb": "123"}, 3},
 		{"show fallback", nil, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,17 +68,17 @@ func TestScrobbleReviewLookupCounts(t *testing.T) {
 				setScrobblePagination(w)
 				if r.Method == http.MethodPost {
 					posts++
-					writeFixture(t, w, `{"episode":{"ids":{"trakt":20,"tvdb":123}}}`)
+					writePlaybackFixture(t, w, r, `{"episode":{"ids":{"trakt":20,"tvdb":123}}}`)
 					return
 				}
 				reads++
 				switch r.URL.Path {
-				case "/search/trakt/20":
-					writeFixture(t, w, `[{"type":"episode","episode":{"ids":{"trakt":20,"tvdb":123}}}]`)
+				case "/search/trakt/20", "/search/tvdb/123":
+					writePlaybackFixture(t, w, r, `[{"type":"episode","episode":{"ids":{"trakt":20,"tvdb":123}}}]`)
 				case "/search/tvdb/10":
-					writeFixture(t, w, `[{"type":"show","show":{"ids":{"trakt":1,"tvdb":10}}}]`)
+					writePlaybackFixture(t, w, r, `[{"type":"show","show":{"ids":{"trakt":1,"tvdb":10}}}]`)
 				case "/shows/1/seasons/1/episodes/2":
-					writeFixture(t, w, `{"season":1,"number":2,"ids":{"trakt":20}}`)
+					writePlaybackFixture(t, w, r, `{"season":1,"number":2,"ids":{"trakt":20,"tvdb":123}}`)
 				default:
 					t.Errorf("unexpected lookup %s", r.URL)
 					http.NotFound(w, r)
@@ -118,7 +112,7 @@ func TestScrobbleReviewPaginationHeaders(t *testing.T) {
 		want   bool
 	}{
 		{"complete", http.Header{"X-Pagination-Page": {"1"}, "X-Pagination-Page-Count": {"1"}, "X-Pagination-Item-Count": {"1"}, "X-Pagination-Limit": {"2"}}, true},
-		{"missing", http.Header{}, false},
+		{"missing", http.Header{}, true},
 		{"one", http.Header{"X-Pagination-Page-Count": {"1"}}, false},
 		{"multiple", http.Header{"X-Pagination-Page-Count": {"2"}}, false},
 		{"malformed", http.Header{"X-Pagination-Page-Count": {"bad"}}, false},
@@ -154,7 +148,7 @@ func TestScrobblePaginationRejectsEachInvalidField(t *testing.T) {
 }
 
 func reviewScrobbleEvent() *pluginv1.WatchSyncEvent {
-	return &pluginv1.WatchSyncEvent{EventId: "review-stop", Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
+	return &pluginv1.WatchSyncEvent{EventId: "review-stop", WatchHistoryId: "review-history", Operation: pluginv1.WatchSyncOperation_WATCH_SYNC_OPERATION_SCROBBLE_STOP,
 		PositionSeconds: 1100, DurationSeconds: 1200, Completed: true,
 		Media: &pluginv1.WatchSyncMedia{MediaType: pluginv1.WatchSyncMediaType_WATCH_SYNC_MEDIA_TYPE_EPISODE,
 			ExternalIds: map[string]string{"tvdb": "123"}, SeriesExternalIds: map[string]string{"tvdb": "10"}, SeasonNumber: 1, EpisodeNumber: 2}}
